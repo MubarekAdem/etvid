@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pro_video_editor/pro_video_editor.dart';
 import 'package:video_player/video_player.dart';
 
+import 'platform/picked_video_source.dart';
 import '../../shared/widgets/glass_panel.dart';
 import 'models/subtitle_cue.dart';
 import 'models/subtitle_style.dart';
@@ -35,6 +34,7 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
   final TextEditingController _textController = TextEditingController();
 
   VideoPlayerController? _videoController;
+  PickedVideoSource? _pickedVideoSource;
   String? _videoPath;
   Size _videoResolution = const Size(1920, 1080);
 
@@ -49,6 +49,7 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
   void dispose() {
     _videoController?.removeListener(_onVideoTick);
     _videoController?.dispose();
+    _pickedVideoSource?.disposeSource();
     _textController.dispose();
     super.dispose();
   }
@@ -133,10 +134,14 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
       _isWorking = true;
     });
 
+    PickedVideoSource? source;
+    var sourceAccepted = false;
+
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowMultiple: false,
+        withData: kIsWeb,
         allowedExtensions: const ['mp4', 'mov', 'm4v', 'mkv', 'webm'],
       );
 
@@ -144,23 +149,28 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
         return;
       }
 
-      if (result == null || result.files.single.path == null) {
+      if (result == null || result.files.isEmpty) {
         setState(() {
           _statusMessage = 'Video selection canceled.';
         });
         return;
       }
 
-      final path = result.files.single.path!;
-      final controller = VideoPlayerController.file(File(path));
+      final selectedFile = result.files.single;
+      final pickedSource = await createPickedVideoSource(selectedFile);
+      source = pickedSource;
+
+      final controller = pickedSource.controller;
       await controller.initialize();
       await controller.setLooping(false);
       controller.addListener(_onVideoTick);
 
       final oldController = _videoController;
+      final oldSource = _pickedVideoSource;
       setState(() {
+        _pickedVideoSource = pickedSource;
         _videoController = controller;
-        _videoPath = path;
+        _videoPath = pickedSource.exportPath;
         if (!controller.value.size.isEmpty) {
           _videoResolution = controller.value.size;
         }
@@ -178,10 +188,18 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
           _selectedCueId = initialCue.id;
         }
       });
+      sourceAccepted = true;
       _syncTextFromSelectedCue();
 
       await oldController?.dispose();
+      oldSource?.disposeSource();
     } catch (error) {
+      if (!sourceAccepted) {
+        source?.controller.removeListener(_onVideoTick);
+        await source?.controller.dispose();
+        source?.disposeSource();
+      }
+
       if (!mounted) {
         return;
       }
@@ -474,6 +492,12 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
     if (text.contains('file') || text.contains('path')) {
       return 'The selected video file is not accessible. Please pick it again.';
     }
+    if (text.contains('browser file bytes')) {
+      return 'The browser could not read this file. Please select it again.';
+    }
+    if (text.contains('unsupported operation') || text.contains('dart:io')) {
+      return 'This action is not supported in the current browser flow. Please retry import.';
+    }
 
     return 'Something went wrong while processing the video. Please try again.';
   }
@@ -497,45 +521,37 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
           children: [
             const _AmbientShapes(),
             SafeArea(
-              child: Padding(
+              child: ListView(
                 padding: const EdgeInsets.all(16),
-                child: Column(
-                  children: [
-                    _buildHeader(),
-                    const SizedBox(height: 14),
-                    Expanded(
-                      child: ListView(
-                        children: [
-                          _buildPreviewCard(),
-                          if (_videoController != null) ...[
-                            const SizedBox(height: 12),
-                            _buildTimelineCard(),
-                            const SizedBox(height: 12),
-                            _buildCueEditorCard(),
-                            const SizedBox(height: 12),
-                            _buildExportCard(),
-                          ],
-                          if (_statusMessage != null) ...[
-                            const SizedBox(height: 12),
-                            _buildMessageCard(
-                              message: _statusMessage!,
-                              accent: const Color(0xFF86EFA0),
-                              icon: Icons.info_outline,
-                            ),
-                          ],
-                          if (_errorMessage != null) ...[
-                            const SizedBox(height: 12),
-                            _buildMessageCard(
-                              message: _errorMessage!,
-                              accent: const Color(0xFFFFB4B4),
-                              icon: Icons.warning_amber_rounded,
-                            ),
-                          ],
-                        ],
-                      ),
+                children: [
+                  _buildHeader(),
+                  const SizedBox(height: 14),
+                  _buildPreviewCard(),
+                  if (_videoController != null) ...[
+                    const SizedBox(height: 12),
+                    _buildTimelineCard(),
+                    const SizedBox(height: 12),
+                    _buildCueEditorCard(),
+                    const SizedBox(height: 12),
+                    _buildExportCard(),
+                  ],
+                  if (_statusMessage != null) ...[
+                    const SizedBox(height: 12),
+                    _buildMessageCard(
+                      message: _statusMessage!,
+                      accent: const Color(0xFF86EFA0),
+                      icon: Icons.info_outline,
                     ),
                   ],
-                ),
+                  if (_errorMessage != null) ...[
+                    const SizedBox(height: 12),
+                    _buildMessageCard(
+                      message: _errorMessage!,
+                      accent: const Color(0xFFFFB4B4),
+                      icon: Icons.warning_amber_rounded,
+                    ),
+                  ],
+                ],
               ),
             ),
           ],
@@ -548,26 +564,26 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
     return GlassPanel(
       borderRadius: 20,
       padding: const EdgeInsets.all(14),
-      child: Row(
-        children: [
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'EtVid Subtitle Studio',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'Author timed subtitles with draggable preview and export-ready layers.',
-                  style: TextStyle(color: Color(0xCCDDE9FF)),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 10),
-          Wrap(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 620;
+
+          final titleBlock = const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'EtVid Subtitle Studio',
+                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+              ),
+              SizedBox(height: 4),
+              Text(
+                'Author timed subtitles with draggable preview and export-ready layers.',
+                style: TextStyle(color: Color(0xCCDDE9FF)),
+              ),
+            ],
+          );
+
+          final actions = Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
@@ -588,8 +604,32 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
                 label: const Text('Add Cue'),
               ),
             ],
-          ),
-        ],
+          );
+
+          if (compact) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                titleBlock,
+                const SizedBox(height: 12),
+                actions,
+              ],
+            );
+          }
+
+          return Row(
+            children: [
+              Expanded(child: titleBlock),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: actions,
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -667,30 +707,67 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
         duration > Duration.zero && _currentPosition > duration ? duration : _currentPosition;
     final sliderValue = boundedPosition.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
 
-    return Row(
-      children: [
-        IconButton.filledTonal(
-          onPressed: _togglePlayback,
-          icon: Icon(
-            controller.value.isPlaying
-                ? Icons.pause_rounded
-                : Icons.play_arrow_rounded,
-          ),
-        ),
-        const SizedBox(width: 6),
-        Text(formatTimestamp(boundedPosition)),
-        Expanded(
-          child: Slider(
-            value: sliderValue,
-            min: 0,
-            max: maxMs,
-            onChanged: duration > Duration.zero
-                ? (value) => _seekTo(Duration(milliseconds: value.round()))
-                : null,
-          ),
-        ),
-        Text(formatTimestamp(duration)),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 430;
+
+        if (compact) {
+          return Column(
+            children: [
+              Row(
+                children: [
+                  IconButton.filledTonal(
+                    onPressed: _togglePlayback,
+                    icon: Icon(
+                      controller.value.isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(formatTimestamp(boundedPosition)),
+                  const Spacer(),
+                  Text(formatTimestamp(duration)),
+                ],
+              ),
+              Slider(
+                value: sliderValue,
+                min: 0,
+                max: maxMs,
+                onChanged: duration > Duration.zero
+                    ? (value) => _seekTo(Duration(milliseconds: value.round()))
+                    : null,
+              ),
+            ],
+          );
+        }
+
+        return Row(
+          children: [
+            IconButton.filledTonal(
+              onPressed: _togglePlayback,
+              icon: Icon(
+                controller.value.isPlaying
+                    ? Icons.pause_rounded
+                    : Icons.play_arrow_rounded,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(formatTimestamp(boundedPosition)),
+            Expanded(
+              child: Slider(
+                value: sliderValue,
+                min: 0,
+                max: maxMs,
+                onChanged: duration > Duration.zero
+                    ? (value) => _seekTo(Duration(milliseconds: value.round()))
+                    : null,
+              ),
+            ),
+            Text(formatTimestamp(duration)),
+          ],
+        );
+      },
     );
   }
 
@@ -1041,7 +1118,10 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage> {
           const SizedBox(height: 10),
           FilledButton.icon(
             onPressed:
-                (_videoController == null || _isWorking || _cues.isEmpty)
+                (!_isExportSupported ||
+                        _videoController == null ||
+                        _isWorking ||
+                        _cues.isEmpty)
                     ? null
                     : _exportVideo,
             icon: const Icon(Icons.movie_creation_outlined),
