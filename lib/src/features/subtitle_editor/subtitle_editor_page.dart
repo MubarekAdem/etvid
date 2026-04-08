@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -357,29 +358,29 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage>
 
   Future<void> _autoTranscribe() async {
     final vp = _videoPath;
-    final vb = _videoBytes;
     if (_isWorking || _isTranscribing) return;
-    
-    if ((vp == null || vp.isEmpty) && vb == null) {
-      if (mounted) setState(() => _errorMessage = 'Cannot read video file data for uploading.');
+
+    if (vp == null || vp.isEmpty) {
+      if (mounted) setState(() => _errorMessage = 'Please import a video before generating subtitles.');
       return;
     }
 
     setState(() {
       _errorMessage = null;
-      _statusMessage = 'Transcribing with Hasab AI...';
+      _statusMessage = 'Extracting audio from video...';
       _isTranscribing = true;
     });
 
+    String? extractedAudioPath;
     try {
-      final String fileName = vp != null && vp.contains('/') 
-          ? vp.split('/').last 
-          : (vp != null && vp.contains('\\') ? vp.split('\\').last : 'video.mp4');
+      extractedAudioPath = await _extractAudioForTranscription(vp);
+
+      if (!mounted) return;
+      setState(() => _statusMessage = 'Transcribing with Hasab AI...');
 
       final newCues = await _hasabService.transcribe(
-        filePath: vb == null ? vp : null,
-        fileBytes: vb,
-        fileName: fileName,
+        filePath: extractedAudioPath,
+        fileName: _fileNameFromPath(extractedAudioPath),
       );
 
       final dur = _videoDuration;
@@ -404,12 +405,73 @@ class _SubtitleEditorPageState extends State<SubtitleEditorPage>
         });
       }
     } finally {
+      await _deleteFileSilently(extractedAudioPath);
       if (mounted) setState(() => _isTranscribing = false);
     }
   }
 
+  Future<String> _extractAudioForTranscription(String videoPath) async {
+    final source = EditorVideo.file(videoPath);
+    final hasAudio = await ProVideoEditor.instance.hasAudioTrack(source);
+    if (!hasAudio) {
+      throw StateError('The selected video has no audio track.');
+    }
+
+    final dir = await getTemporaryDirectory();
+    final out = '${dir.path}/etvid_audio_${DateTime.now().millisecondsSinceEpoch}.wav';
+
+    return ProVideoEditor.instance.extractAudioToFile(
+      out,
+      AudioExtractConfigs(video: source, format: AudioFormat.wav),
+    );
+  }
+
+  Future<void> _deleteFileSilently(String? path) async {
+    if (path == null || path.isEmpty) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {
+      // No-op: cleanup failures should not break user flow.
+    }
+  }
+
+  String _fileNameFromPath(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    if (slash < 0 || slash == normalized.length - 1) return normalized;
+    return normalized.substring(slash + 1);
+  }
+
   String _friendlyError(Object e) {
-    return e.toString();
+    final raw = e.toString();
+    final msg = raw.toLowerCase();
+
+    if (msg.contains('no audio track')) {
+      return 'The selected video has no audio track. Choose a video with audible speech.';
+    }
+    if (msg.contains('must be of') &&
+        (msg.contains('mp3') || msg.contains('wav') || msg.contains('m4a') || msg.contains('ogg'))) {
+      return 'Could not prepare the video audio for transcription. Try a different video or trim it and try again.';
+    }
+    if (msg.contains('too large') || msg.contains('25mb')) {
+      return 'The extracted audio is too large for transcription. Use a shorter clip and try again.';
+    }
+    if (msg.contains('socketexception') ||
+        msg.contains('network') ||
+        msg.contains('connection')) {
+      return 'Network issue detected. Check your connection and try again.';
+    }
+    if (msg.contains('unauthorized') || msg.contains('401') || msg.contains('api key')) {
+      return 'Transcription is unavailable due to API authentication settings.';
+    }
+    if (msg.contains('has not been implemented')) {
+      return 'Audio extraction is not supported on this platform yet. Try Android, iOS, or macOS.';
+    }
+
+    return 'Something went wrong while processing your request. Please try again.';
   }
 
   // ──────────────────────────────────────────────
